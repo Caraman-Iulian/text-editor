@@ -1,0 +1,20 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# App caches / outputs
+.font_cache.json
+sample_videos/
+test_output/
+output/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

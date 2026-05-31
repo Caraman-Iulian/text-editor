@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mass-video-text-editor"
+version = "1.0.0"
+description = "Batch-add the same text overlay to multiple videos at near-original quality."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6",
+    "fonttools>=4.40",
+]
+
+[project.scripts]
+mass-video-text-editor = "mass_video_editor.app:run"
+
+[tool.setuptools]
+packages = ["mass_video_editor"]
