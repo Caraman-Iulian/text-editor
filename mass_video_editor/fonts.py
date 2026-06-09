@@ -10,8 +10,10 @@ output.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -161,3 +163,57 @@ def pick_default_face(faces: list[FontFace]) -> FontFace | None:
         if name in by_family_lower:
             return by_family_lower[name]
     return faces[0]
+
+
+# --- Resolving a face to a file FFmpeg can load -------------------------------
+
+# FFmpeg's drawtext filter has no way to select a face *inside* a TrueType
+# collection (.ttc) — there is no `fontindex` option. Many system fonts on
+# macOS/Windows are .ttc files where the wanted style lives at index > 0, so we
+# extract that single face into a standalone font file and hand FFmpeg that.
+_face_file_cache: dict[tuple[str, int, int], str] = {}
+
+
+def _cache_dir() -> Path:
+    d = Path(tempfile.gettempdir()) / "mvte_fonts"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def resolve_font_file(face: FontFace) -> str:
+    """Return a path to a font file FFmpeg can load for ``face``.
+
+    For a plain single-face ``.ttf``/``.otf`` this is just the original path.
+    For a face inside a ``.ttc`` collection (or any index > 0) we materialise
+    that single face to a standalone file and return that, because FFmpeg can
+    only load face 0 of whatever file it is given. Results are cached.
+    """
+    suffix = Path(face.path).suffix.lower()
+    if face.index == 0 and suffix != ".ttc":
+        return face.path
+
+    try:
+        mtime = int(os.path.getmtime(face.path))
+    except OSError:
+        mtime = 0
+    key = (face.path, face.index, mtime)
+    cached = _face_file_cache.get(key)
+    if cached and os.path.exists(cached):
+        return cached
+
+    try:
+        font = TTFont(face.path, fontNumber=face.index, lazy=False)
+        is_cff = "CFF " in font or "CFF2" in font
+        out_suffix = ".otf" if is_cff else ".ttf"
+        digest = hashlib.sha1(
+            f"{face.path}|{face.index}|{mtime}".encode("utf-8")
+        ).hexdigest()[:16]
+        out_path = str(_cache_dir() / f"{digest}{out_suffix}")
+        font.save(out_path)
+        font.close()
+        _face_file_cache[key] = out_path
+        return out_path
+    except Exception:
+        # Fall back to the raw file; FFmpeg will load face 0. The chosen style
+        # may differ, but rendering still succeeds rather than failing outright.
+        return face.path

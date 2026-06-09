@@ -116,6 +116,7 @@ class MainWindow(QWidget):
             self.output_dir = str(Path.home())
         self._frame_cache: dict[str, QPixmap] = {}
         self._font_id_cache: dict[str, str] = {}
+        self._failures: dict[str, str] = {}
         self.worker: ProcessWorker | None = None
 
         self.all_faces = fonts.discover_fonts()
@@ -588,6 +589,7 @@ class MainWindow(QWidget):
         self.worker.finished_all.connect(self._on_all_done)
         self._total = len(self.infos)
         self._current_index = 0
+        self._failures = {}
         self.worker.start()
 
     def _set_processing(self, busy: bool) -> None:
@@ -613,12 +615,33 @@ class MainWindow(QWidget):
             info = self.infos[index]
             item.setText(f"{mark}  {info.name}   ·   {info.width}×{info.height}")
             item.setForeground(QColor(theme.SUCCESS if ok else theme.DANGER))
+        if not ok:
+            self._failures[self.infos[index].name] = message
 
     def _on_all_done(self, success: int, total: int) -> None:
         self._set_processing(False)
         self.progress.setValue(100 if success == total and total else self.progress.value())
         if self.worker and self.worker._cancel:
             self.status_label.setText(f"Cancelled. {success}/{total} saved.")
+        elif self._failures:
+            self.status_label.setText(
+                f"Done with errors: {success}/{total} saved to your output folder."
+            )
+            log_path = self._write_error_log()
+            first_name = next(iter(self._failures))
+            first_err = (self._failures[first_name] or "Unknown error").strip()
+            snippet = first_err[-700:]
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Some videos failed")
+            box.setText(
+                f"{success} of {total} videos were saved to:\n{self.output_dir}\n\n"
+                f"{len(self._failures)} failed. First error ({first_name}):"
+            )
+            box.setInformativeText(snippet)
+            if log_path:
+                box.setDetailedText(f"Full log saved to:\n{log_path}\n\n" + self._all_errors_text())
+            box.exec()
         else:
             self.status_label.setText(
                 f"Done! {success}/{total} videos saved to your output folder."
@@ -628,6 +651,21 @@ class MainWindow(QWidget):
                 f"{success} of {total} videos were processed and saved to:\n{self.output_dir}",
             )
         self.worker = None
+
+    def _all_errors_text(self) -> str:
+        parts = []
+        for name, err in self._failures.items():
+            parts.append(f"=== {name} ===\n{(err or '').strip()}\n")
+        return "\n".join(parts)
+
+    def _write_error_log(self) -> str:
+        try:
+            log_path = str(Path(self.output_dir) / "mass-video-text-editor-errors.log")
+            with open(log_path, "w", encoding="utf-8") as handle:
+                handle.write(self._all_errors_text())
+            return log_path
+        except OSError:
+            return ""
 
     def _cancel_processing(self) -> None:
         if self.worker:

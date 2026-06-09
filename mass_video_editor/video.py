@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .fonts import FontFace
+from .fonts import FontFace, resolve_font_file
 
 VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".flv", ".wmv", ".mpg",
@@ -233,15 +233,17 @@ def build_drawtext_filter(overlay: TextOverlay, video_height: int, textfile_path
         raise ValueError("A font must be selected before rendering.")
 
     font_size = overlay.font_size_px(video_height)
+    # FFmpeg can only load face 0 of a given font file and has no `fontindex`
+    # option, so resolve to a standalone file for the exact selected face
+    # (important for .ttc collections on macOS/Windows).
+    font_file = resolve_font_file(overlay.font)
     options: list[str] = [
-        f"fontfile={_quote(overlay.font.path)}",
+        f"fontfile={_quote(font_file)}",
         f"textfile={_quote(textfile_path)}",
         "expansion=none",          # treat text literally (no %{...} / strftime)
         f"fontsize={font_size}",
         f"fontcolor={_hex_to_ffmpeg_color(overlay.color, overlay.opacity)}",
     ]
-    if overlay.font.index:
-        options.append(f"fontindex={overlay.font.index}")
 
     if overlay.outline and overlay.outline_width > 0:
         options.append(f"borderw={overlay.outline_width}")
@@ -348,12 +350,24 @@ def process_video(
             # Tag so Apple players recognise the HEVC stream.
             cmd += ["-tag:v", "hvc1"]
 
-        cmd += ["-c:a", "copy"]
-        if Path(output_path).suffix.lower() in (".mp4", ".mov", ".m4v"):
-            cmd += ["-movflags", "+faststart"]
-        cmd.append(output_path)
+        is_mp4ish = Path(output_path).suffix.lower() in (".mp4", ".mov", ".m4v")
+        tail = (["-movflags", "+faststart"] if is_mp4ish else []) + [output_path]
 
-        return _run_ffmpeg(cmd, info, output_path, progress, should_cancel)
+        # Prefer copying audio untouched; if that combination is rejected (some
+        # sources have audio that can't be muxed as-is), retry re-encoding to AAC
+        # rather than failing the whole file.
+        audio_variants = [["-c:a", "copy"]]
+        if info.has_audio:
+            audio_variants.append(["-c:a", "aac", "-b:a", "192k"])
+
+        result = ProcessResult(info.path, output_path, False, "no audio variant ran")
+        for audio_args in audio_variants:
+            result = _run_ffmpeg(
+                cmd + audio_args + tail, info, output_path, progress, should_cancel
+            )
+            if result.ok or (should_cancel and should_cancel()):
+                break
+        return result
 
 
 _TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
