@@ -318,8 +318,14 @@ def process_video(
     settings: EncodeSettings | None = None,
     progress: Callable[[float], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    overlay_png: str | None = None,
 ) -> ProcessResult:
     """Burn ``overlay`` onto a single video and write it to ``output_path``.
+
+    When ``overlay_png`` (a full-frame transparent image) is given, the text is
+    composited with FFmpeg's built-in ``overlay`` filter — this needs no font
+    support compiled into FFmpeg. Otherwise we fall back to the ``drawtext``
+    filter (requires libfreetype).
 
     Audio is stream-copied (untouched). Video is re-encoded at a high-quality
     CRF using an encoder matched to the source codec.
@@ -332,10 +338,22 @@ def process_video(
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
     with _TempText(overlay.text) as textfile_path:
-        vf = build_drawtext_filter(overlay, info.height, textfile_path)
         encoder = choose_encoder(info.video_codec)
-        cmd = [ffmpeg, "-y", "-i", info.path, "-vf", vf]
 
+        if overlay_png:
+            # Lay the rendered text image over the video frame-for-frame.
+            filtergraph = "[0:v][1:v]overlay=x=0:y=0:format=auto[v]"
+            base = [
+                ffmpeg, "-y", "-i", info.path, "-i", overlay_png,
+                "-filter_complex", filtergraph, "-map", "[v]",
+            ]
+            audio_prefix = ["-map", "0:a?"]
+        else:
+            vf = build_drawtext_filter(overlay, info.height, textfile_path)
+            base = [ffmpeg, "-y", "-i", info.path, "-vf", vf]
+            audio_prefix = []
+
+        cmd = list(base)
         if encoder in ("libx264", "libx265"):
             cmd += ["-c:v", encoder, "-preset", settings.preset, "-crf", str(settings.crf)]
         elif encoder == "libvpx-vp9":
@@ -356,9 +374,9 @@ def process_video(
         # Prefer copying audio untouched; if that combination is rejected (some
         # sources have audio that can't be muxed as-is), retry re-encoding to AAC
         # rather than failing the whole file.
-        audio_variants = [["-c:a", "copy"]]
+        audio_variants = [audio_prefix + ["-c:a", "copy"]]
         if info.has_audio:
-            audio_variants.append(["-c:a", "aac", "-b:a", "192k"])
+            audio_variants.append(audio_prefix + ["-c:a", "aac", "-b:a", "192k"])
 
         result = ProcessResult(info.path, output_path, False, "no audio variant ran")
         for audio_args in audio_variants:

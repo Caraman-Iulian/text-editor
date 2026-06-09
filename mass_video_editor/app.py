@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPixmap
+from PySide6.QtGui import QColor, QFontDatabase, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__, fonts, theme
 from .preview import PreviewWidget
+from .render import save_overlay_png
 from .video import (
     ANCHOR_PRESETS,
     VIDEO_EXTENSIONS,
@@ -61,12 +62,13 @@ class ProcessWorker(QThread):
     file_done = Signal(int, bool, str)
     finished_all = Signal(int, int)
 
-    def __init__(self, infos, overlay, out_dir, settings):
+    def __init__(self, infos, overlay, out_dir, settings, overlay_pngs=None):
         super().__init__()
         self._infos: list[VideoInfo] = infos
         self._overlay: TextOverlay = overlay
         self._out_dir = out_dir
         self._settings = settings
+        self._overlay_pngs: dict[tuple[int, int], str] = overlay_pngs or {}
         self._cancel = False
 
     def cancel(self) -> None:
@@ -79,10 +81,12 @@ class ProcessWorker(QThread):
                 break
             self.file_started.emit(index)
             out = output_path_for(info.path, self._out_dir)
+            png = self._overlay_pngs.get((info.width, info.height))
             result = process_video(
                 info, self._overlay, out, self._settings,
                 progress=lambda f, i=index: self.file_progress.emit(i, f),
                 should_cancel=lambda: self._cancel,
+                overlay_png=png,
             )
             if result.ok:
                 success += 1
@@ -477,15 +481,36 @@ class MainWindow(QWidget):
         self.preview.set_overlay(self.overlay, family)
 
     def _qt_family_for_face(self, face: fonts.FontFace) -> str:
-        """Load the exact font file into Qt so the preview matches the output."""
-        cached = self._font_id_cache.get(face.path)
+        """Load the exact font face into Qt so the preview matches the output.
+
+        We load the *resolved* single-face file (faces inside a .ttc are
+        extracted to a standalone file) so the chosen style — Bold, etc. — maps
+        to its own Qt family and renders identically in preview and export.
+        """
+        font_path = fonts.resolve_font_file(face)
+        cached = self._font_id_cache.get(font_path)
         if cached:
             return cached
-        font_id = QFontDatabase.addApplicationFont(face.path)
+        font_id = QFontDatabase.addApplicationFont(font_path)
         families = QFontDatabase.applicationFontFamilies(font_id) if font_id != -1 else []
         family = families[0] if families else face.family
-        self._font_id_cache[face.path] = family
+        self._font_id_cache[font_path] = family
         return family
+
+    def _render_overlay_pngs(self, overlay: TextOverlay, family: str) -> dict:
+        """Render the overlay to a PNG for each distinct (width, height)."""
+        out_dir = Path(tempfile.gettempdir()) / "mvte_overlays"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pngs: dict[tuple[int, int], str] = {}
+        for info in self.infos:
+            key = (info.width, info.height)
+            if key in pngs or info.width <= 0 or info.height <= 0:
+                continue
+            dest = str(out_dir / f"overlay_{info.width}x{info.height}.png")
+            if save_overlay_png(overlay, info.width, info.height, family, dest):
+                pngs[key] = dest
+        self._overlay_pngs = pngs
+        return pngs
 
     def _on_family_changed(self, family: str) -> None:
         if family in self.faces_by_family:
@@ -581,8 +606,16 @@ class MainWindow(QWidget):
         settings = EncodeSettings(crf=crf)
         overlay_copy = copy.deepcopy(self.overlay)
 
+        # Render the text overlay once per distinct video resolution (on this,
+        # the GUI thread) so FFmpeg only has to composite it — no font support
+        # required in FFmpeg itself.
+        family = self._qt_family_for_face(self.overlay.font)
+        overlay_pngs = self._render_overlay_pngs(overlay_copy, family)
+
         self._set_processing(True)
-        self.worker = ProcessWorker(list(self.infos), overlay_copy, self.output_dir, settings)
+        self.worker = ProcessWorker(
+            list(self.infos), overlay_copy, self.output_dir, settings, overlay_pngs
+        )
         self.worker.file_started.connect(self._on_file_started)
         self.worker.file_progress.connect(self._on_file_progress)
         self.worker.file_done.connect(self._on_file_done)

@@ -5,22 +5,13 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
-    QFont,
-    QFontMetricsF,
     QPainter,
-    QPainterPath,
-    QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import QWidget
 
+from .render import draw_overlay
 from .video import TextOverlay
-
-
-def _qcolor(hex_color: str, opacity: float = 1.0) -> QColor:
-    c = QColor(hex_color)
-    c.setAlphaF(max(0.0, min(1.0, opacity)))
-    return c
 
 
 class PreviewWidget(QWidget):
@@ -90,61 +81,10 @@ class PreviewWidget(QWidget):
             return
 
         if self.overlay and self.overlay.text.strip():
-            self._draw_text(painter, rect)
-
-    def _build_font(self, scale: float) -> QFont:
-        assert self.overlay is not None
-        px = max(4.0, self.overlay.font_size_px(self._video_h) * scale)
-        font = QFont(self._font_family)
-        font.setPixelSize(round(px))
-        return font
-
-    def _draw_text(self, painter: QPainter, rect: QRectF) -> None:
-        assert self.overlay is not None
-        scale = rect.height() / self._video_h if self._video_h else 1.0
-        font = self._build_font(scale)
-        metrics = QFontMetricsF(font)
-        lines = self.overlay.text.split("\n")
-        line_h = metrics.height()
-        block_w = max((metrics.horizontalAdvance(ln) for ln in lines), default=0.0)
-        block_h = line_h * len(lines)
-
-        center = QPointF(
-            rect.left() + rect.width() * self.overlay.pos_x,
-            rect.top() + rect.height() * self.overlay.pos_y,
-        )
-        # Clamp so the block stays fully inside the frame.
-        left = min(max(center.x() - block_w / 2, rect.left()), rect.right() - block_w)
-        top = min(max(center.y() - block_h / 2, rect.top()), rect.bottom() - block_h)
-        left = max(left, rect.left())
-        top = max(top, rect.top())
-
-        pad = self.overlay.box_padding * scale
-        if self.overlay.box:
-            box_rect = QRectF(left - pad, top - pad, block_w + 2 * pad, block_h + 2 * pad)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(_qcolor(self.overlay.box_color, self.overlay.box_opacity))
-            painter.drawRoundedRect(box_rect, 6 * scale, 6 * scale)
-
-        painter.setFont(font)
-        outline_w = self.overlay.outline_width * scale if self.overlay.outline else 0.0
-        baseline_y = top + metrics.ascent()
-        for line in lines:
-            path = QPainterPath()
-            path.addText(QPointF(left, baseline_y), font, line)
-            if outline_w > 0:
-                pen = QPen(_qcolor(self.overlay.outline_color, 1.0))
-                pen.setWidthF(outline_w * 2)
-                pen.setJoinStyle(Qt.RoundJoin)
-                painter.setPen(pen)
-                painter.setBrush(Qt.NoBrush)
-                painter.drawPath(path)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(_qcolor(self.overlay.color, self.overlay.opacity))
-            painter.drawPath(path)
-            baseline_y += line_h
-
-        self._text_block = QRectF(left, top, block_w, block_h)
+            scale = rect.height() / self._video_h if self._video_h else 1.0
+            self._text_block = draw_overlay(
+                painter, self.overlay, rect, self._font_family, self._video_h, scale
+            )
 
     # -- dragging ------------------------------------------------------------
     def mousePressEvent(self, event) -> None:  # noqa: N802
